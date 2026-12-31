@@ -1,0 +1,7 @@
+.godot-src/
+godot/
+dist/
+*.ipa
+build.log
+package.log
+.DS_Store

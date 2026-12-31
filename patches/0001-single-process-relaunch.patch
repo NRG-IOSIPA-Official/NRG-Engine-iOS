@@ -1,0 +1,294 @@
+diff --git a/drivers/apple_embedded/godot_view_renderer.mm b/drivers/apple_embedded/godot_view_renderer.mm
+index 60c6701..34b7298 100644
+--- a/drivers/apple_embedded/godot_view_renderer.mm
++++ b/drivers/apple_embedded/godot_view_renderer.mm
+@@ -30,6 +30,8 @@
+ 
+ #import "godot_view_renderer.h"
+ 
++extern bool apple_embedded_relaunch(const List<String> &p_args);
++
+ #include "core/config/project_settings.h"
+ #include "core/os/keyboard.h"
+ #include "core/os/os.h"
+@@ -49,6 +51,7 @@
+ @property(assign, nonatomic) BOOL hasFinishedProjectDataSetup;
+ @property(assign, nonatomic) BOOL hasStartedMain;
+ @property(assign, nonatomic) BOOL hasFinishedSetup;
++@property(strong, nonatomic) UIButton *nrgStopButton;
+ 
+ @end
+ 
+@@ -108,12 +111,51 @@
+ 	}
+ }
+ 
++- (void)nrgStopPressed {
++	OS_AppleEmbedded::get_singleton()->nrg_request_quit_current();
++}
++
+ - (void)renderOnView:(UIView *)view {
+-	if (!OS_AppleEmbedded::get_singleton()) {
++	OS_AppleEmbedded *os = OS_AppleEmbedded::get_singleton();
++	if (!os) {
+ 		return;
+ 	}
+ 
+-	OS_AppleEmbedded::get_singleton()->iterate();
++	bool exit_requested = os->iterate();
++
++	// NRG Engine: Stop overlay while a Play session runs in-process.
++	BOOL show_stop = os->nrg_has_return_to_editor() ? YES : NO;
++	if (show_stop && !self.nrgStopButton) {
++		UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
++		[button setTitle:@"\u25a0 Stop" forState:UIControlStateNormal];
++		[button setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
++		button.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.55];
++		button.layer.cornerRadius = 10;
++		button.titleLabel.font = [UIFont boldSystemFontOfSize:15];
++		[button addTarget:self action:@selector(nrgStopPressed) forControlEvents:UIControlEventTouchUpInside];
++		self.nrgStopButton = button;
++		[view addSubview:button];
++	}
++	if (self.nrgStopButton) {
++		self.nrgStopButton.hidden = !show_stop;
++		if (show_stop) {
++			CGFloat w = 92;
++			CGFloat h = 40;
++			self.nrgStopButton.frame = CGRectMake(view.bounds.size.width - w - 14, 14, w, h);
++			[view bringSubviewToFront:self.nrgStopButton];
++		}
++	}
++
++	if (exit_requested) {
++		// NRG Engine single-process relaunch: pending create_instance
++		// arguments win; otherwise, if a Play session just ended,
++		// return to the editor. A plain quit with neither stays quit
++		// (the view stops iterating on a torn-down instance).
++		List<String> args;
++		if (os->nrg_take_pending_relaunch(args) || os->nrg_take_return_args(args)) {
++			apple_embedded_relaunch(args);
++		}
++	}
+ }
+ 
+ @end
+diff --git a/drivers/apple_embedded/os_apple_embedded.h b/drivers/apple_embedded/os_apple_embedded.h
+index d801a86..9c92930 100644
+--- a/drivers/apple_embedded/os_apple_embedded.h
++++ b/drivers/apple_embedded/os_apple_embedded.h
+@@ -87,6 +87,17 @@ private:
+ 
+ 	mutable String remote_fs_dir;
+ 
++	// NRG Engine: single-process relaunch. iOS cannot spawn a second
++	// Godot process, so create_instance() records the arguments the
++	// desktop build would pass to a child process and the renderer
++	// loop tears down and re-setups Main with them in-process.
++	List<String> nrg_pending_relaunch_args;
++	bool nrg_has_pending_relaunch = false;
++	// When Play tears the editor down to run the game, this holds the
++	// arguments that bring the editor back when the game quits.
++	List<String> nrg_return_args;
++	bool nrg_has_return_args = false;
++
+ public:
+ 	static OS_AppleEmbedded *get_singleton();
+ 
+@@ -117,7 +128,20 @@ public:
+ 
+ 	virtual String get_user_data_dir(const String &p_user_dir) const override;
+ 
++	virtual String get_data_path() const override;
++	virtual String get_config_path() const override;
+ 	virtual String get_cache_path() const override;
++
++	// NRG Engine single-process relaunch (see above).
++	virtual Error create_instance(const List<String> &p_arguments, ProcessID *r_child_id = nullptr) override;
++	virtual Error create_process(const String &p_path, const List<String> &p_arguments, ProcessID *r_child_id = nullptr, bool p_open_console = false) override;
++	virtual Error execute(const String &p_path, const List<String> &p_arguments, String *r_pipe = nullptr, int *r_exitcode = nullptr, bool read_stderr = false, Mutex *p_pipe_mutex = nullptr, bool p_open_console = false) override;
++	virtual Error kill(const ProcessID &p_pid) override;
++	virtual bool is_process_running(const ProcessID &p_pid) const override;
++	bool nrg_take_pending_relaunch(List<String> &r_args);
++	bool nrg_has_return_to_editor() const { return nrg_has_return_args; }
++	bool nrg_take_return_args(List<String> &r_args);
++	void nrg_request_quit_current();
+ 	virtual String get_temp_path() const override;
+ 	virtual String get_resource_dir() const override;
+ 	virtual String get_bundle_resource_dir() const override;
+diff --git a/drivers/apple_embedded/os_apple_embedded.mm b/drivers/apple_embedded/os_apple_embedded.mm
+index 84e4821..5c5bb4e 100644
+--- a/drivers/apple_embedded/os_apple_embedded.mm
++++ b/drivers/apple_embedded/os_apple_embedded.mm
+@@ -48,6 +48,7 @@
+ #include "drivers/sdl/joypad_sdl.h"
+ #endif
+ #include "main/main.h"
++#include "scene/main/scene_tree.h"
+ #include "servers/camera/camera_server.h"
+ 
+ #import <AVFoundation/AVFAudio.h>
+@@ -245,6 +246,119 @@ void OS_AppleEmbedded::start() {
+ 	}
+ }
+ 
++// NRG Engine: single-process relaunch implementation.
++static const ProcessID NRG_FAKE_CHILD_PID = 999999;
++
++Error OS_AppleEmbedded::create_instance(const List<String> &p_arguments, ProcessID *r_child_id) {
++	List<String> args;
++	bool is_play_launch = false;
++	String project_path;
++	for (List<String>::Element *E = p_arguments.front(); E; E = E->next()) {
++		const String &arg = E->get();
++		if (arg == "--editor-pid") {
++			is_play_launch = true;
++		}
++		if (arg == "--path" && E->next()) {
++			project_path = E->next()->get();
++		}
++	}
++	for (List<String>::Element *E = p_arguments.front(); E; E = E->next()) {
++		const String &arg = E->get();
++		// The editor that would serve the debugger is torn down for
++		// Play, so strip debugger/breakpoint arguments for the game.
++		if (is_play_launch && (arg == "--remote-debug" || arg == "--editor-pid" || arg == "--breakpoints")) {
++			if (E->next()) {
++				E = E->next();
++			}
++			continue;
++		}
++		if (is_play_launch && (arg == "--skip-breakpoints" || arg == "--ignore-error-breaks")) {
++			continue;
++		}
++		args.push_back(arg);
++	}
++	if (is_play_launch && !project_path.is_empty()) {
++		nrg_return_args.clear();
++		nrg_return_args.push_back("--path");
++		nrg_return_args.push_back(project_path.replace("%20", " "));
++		nrg_return_args.push_back("--editor");
++		nrg_has_return_args = true;
++	}
++	nrg_pending_relaunch_args = args;
++	nrg_has_pending_relaunch = true;
++	if (r_child_id) {
++		*r_child_id = NRG_FAKE_CHILD_PID;
++	}
++	// Project Manager quits itself after create_instance(); the editor
++	// does not (Play), so request quit here. During Main::cleanup()
++	// (restart_on_exit) main_loop is already gone and this is a no-op.
++	nrg_request_quit_current();
++	return OK;
++}
++
++Error OS_AppleEmbedded::create_process(const String &p_path, const List<String> &p_arguments, ProcessID *r_child_id, bool p_open_console) {
++	// iOS apps cannot spawn child processes.
++	ERR_PRINT("NRG Engine: spawning processes is not available on iOS: " + p_path);
++	return ERR_UNAVAILABLE;
++}
++
++Error OS_AppleEmbedded::execute(const String &p_path, const List<String> &p_arguments, String *r_pipe, int *r_exitcode, bool read_stderr, Mutex *p_pipe_mutex, bool p_open_console) {
++	ERR_PRINT("NRG Engine: executing external programs is not available on iOS: " + p_path);
++	if (r_pipe) {
++		*r_pipe = "";
++	}
++	if (r_exitcode) {
++		*r_exitcode = -1;
++	}
++	return ERR_UNAVAILABLE;
++}
++
++Error OS_AppleEmbedded::kill(const ProcessID &p_pid) {
++	if (p_pid == NRG_FAKE_CHILD_PID) {
++		// Stopping Play from the editor: the game runs in-process, so
++		// quitting the current main loop is the stop action.
++		nrg_request_quit_current();
++		return OK;
++	}
++	return ERR_UNAVAILABLE;
++}
++
++bool OS_AppleEmbedded::is_process_running(const ProcessID &p_pid) const {
++	if (p_pid == NRG_FAKE_CHILD_PID) {
++		return nrg_has_pending_relaunch || nrg_has_return_args;
++	}
++	return false;
++}
++
++bool OS_AppleEmbedded::nrg_take_pending_relaunch(List<String> &r_args) {
++	if (!nrg_has_pending_relaunch) {
++		return false;
++	}
++	r_args = nrg_pending_relaunch_args;
++	nrg_pending_relaunch_args.clear();
++	nrg_has_pending_relaunch = false;
++	return true;
++}
++
++bool OS_AppleEmbedded::nrg_take_return_args(List<String> &r_args) {
++	if (!nrg_has_return_args) {
++		return false;
++	}
++	r_args = nrg_return_args;
++	nrg_return_args.clear();
++	nrg_has_return_args = false;
++	return true;
++}
++
++void OS_AppleEmbedded::nrg_request_quit_current() {
++	if (main_loop) {
++		SceneTree *tree = Object::cast_to<SceneTree>(main_loop);
++		if (tree) {
++			tree->quit();
++		}
++	}
++}
++
+ void OS_AppleEmbedded::finalize() {
+ 	deinitialize_modules();
+ 
+diff --git a/platform/ios/main_ios.mm b/platform/ios/main_ios.mm
+index 7d61b8a..b442597 100644
+--- a/platform/ios/main_ios.mm
++++ b/platform/ios/main_ios.mm
+@@ -78,3 +78,39 @@ void apple_embedded_finish() {
+ 	godot_cleanup_profiler();
+ 	delete os;
+ }
++
++// NRG Engine: tear the current Godot instance down and set it up again
++// in the same process with new arguments (Project Manager <-> Editor,
++// Play, restart). Returns false if setup fails; the caller then keeps
++// the app alive on a dead view rather than crashing, and the user can
++// force-quit. The OS object and the UIKit view/layer persist.
++bool apple_embedded_relaunch(const List<String> &p_args) {
++	// Capture before cleanup() clears it.
++	String exec_path = OS::get_singleton()->get_executable_path();
++	Main::cleanup();
++
++	// Build a C argv: argv[0] is the executable path placeholder.
++	if (exec_path.is_empty()) {
++		exec_path = "NRG Engine";
++	}
++	Vector<CharString> storage;
++	storage.push_back(exec_path.utf8());
++	for (const String &arg : p_args) {
++		storage.push_back(arg.utf8());
++	}
++	Vector<char *> argv;
++	for (int i = 0; i < storage.size(); i++) {
++		argv.push_back((char *)storage[i].get_data());
++	}
++	argv.push_back(nullptr);
++
++	Error err = Main::setup(argv[0], storage.size() - 1, &argv[1], false);
++	if (err != OK) {
++		ERR_PRINT("NRG Engine: relaunch setup failed.");
++		return false;
++	}
++	os->initialize_modules();
++	Main::setup2();
++	os->start();
++	return true;
++}

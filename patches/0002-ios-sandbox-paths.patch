@@ -1,0 +1,76 @@
+diff --git a/drivers/apple_embedded/os_apple_embedded.h b/drivers/apple_embedded/os_apple_embedded.h
+--- a/drivers/apple_embedded/os_apple_embedded.h
++++ b/drivers/apple_embedded/os_apple_embedded.h
+@@ -143,6 +143,7 @@
+ 	bool nrg_take_return_args(List<String> &r_args);
+ 	void nrg_request_quit_current();
+ 	virtual String get_temp_path() const override;
++	virtual String get_system_dir(SystemDir p_dir, bool p_shared_storage = true) const override;
+ 	virtual String get_resource_dir() const override;
+ 	virtual String get_bundle_resource_dir() const override;
+ 
+diff --git a/drivers/apple_embedded/os_apple_embedded.mm b/drivers/apple_embedded/os_apple_embedded.mm
+--- a/drivers/apple_embedded/os_apple_embedded.mm
++++ b/drivers/apple_embedded/os_apple_embedded.mm
+@@ -516,6 +516,44 @@
+ 		}
+ 	}
+ 	return ret;
++}
++
++String OS_AppleEmbedded::get_data_path() const {
++	// NRG Engine: editor data/config must live in the sandbox
++	// Application Support directory, not "." (the app bundle).
++	static String ret;
++	if (ret.is_empty()) {
++		NSArray *paths = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES);
++		if (paths && [paths count] >= 1) {
++			ret.append_utf8([[paths firstObject] UTF8String]);
++		}
++	}
++	return ret;
++}
++
++String OS_AppleEmbedded::get_config_path() const {
++	return get_data_path();
++}
++
++String OS_AppleEmbedded::get_system_dir(SystemDir p_dir, bool p_shared_storage) const {
++	// NRG Engine: Documents is the user-visible sandbox folder
++	// (Files app); map the desktop dirs onto it.
++	switch (p_dir) {
++		case SYSTEM_DIR_DOCUMENTS:
++		case SYSTEM_DIR_DOWNLOADS:
++		case SYSTEM_DIR_DESKTOP:
++		case SYSTEM_DIR_MOVIES:
++		case SYSTEM_DIR_MUSIC:
++		case SYSTEM_DIR_PICTURES: {
++			NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
++			if (paths && [paths count] >= 1) {
++				return String::utf8([[paths firstObject] UTF8String]);
++			}
++			return ".";
++		}
++		default:
++			return ".";
++	}
+ }
+ 
+ String OS_AppleEmbedded::get_cache_path() const {
+diff --git a/editor/settings/editor_settings.cpp b/editor/settings/editor_settings.cpp
+--- a/editor/settings/editor_settings.cpp
++++ b/editor/settings/editor_settings.cpp
+@@ -666,7 +666,13 @@
+ 
+ 	// Directories
+ 	EDITOR_SETTING(Variant::STRING, PROPERTY_HINT_GLOBAL_DIR, "filesystem/directories/autoscan_project_path", "", "")
++#ifdef APPLE_EMBEDDED_ENABLED
++	// NRG Engine: projects live in Documents/Projects so they are
++	// visible in the Files app and survive app updates.
++	const String fs_dir_default_project_path = OS::get_singleton()->get_system_dir(OS::SYSTEM_DIR_DOCUMENTS).path_join("Projects");
++#else
+ 	const String fs_dir_default_project_path = OS::get_singleton()->has_environment("HOME") ? OS::get_singleton()->get_environment("HOME") : OS::get_singleton()->get_system_dir(OS::SYSTEM_DIR_DOCUMENTS);
++#endif
+ 	EDITOR_SETTING_BASIC(Variant::STRING, PROPERTY_HINT_GLOBAL_DIR, "filesystem/directories/default_project_path", fs_dir_default_project_path, "")
+ 
+ 	// On save

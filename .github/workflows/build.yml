@@ -1,0 +1,85 @@
+name: Build NRG Engine IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+env:
+  GODOT_COMMIT: ed1daf0bf001b61586d9930840f2f1394092c079
+  GODOT_TAG: 4.7.2-stable
+  SCONS_FLAGS: >-
+    platform=ios target=editor arch=arm64 optimize=size
+    debug_symbols=no lto=none vulkan=no metal=yes opengl3=yes
+    accesskit=no module_text_server_fb_enabled=yes
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 180
+    steps:
+      - name: Checkout NRG Engine
+        uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          sw_vers
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          python3 --version
+
+      - name: Install SCons
+        run: python3 -m pip install --break-system-packages "scons>=4.8"
+
+      - name: Clone Godot ${{ env.GODOT_TAG }}
+        run: |
+          git clone --depth 1 --branch "$GODOT_TAG" https://github.com/godotengine/godot.git godot
+          cd godot
+          test "$(git rev-parse HEAD)" = "$GODOT_COMMIT" || { echo "Godot commit mismatch: $(git rev-parse HEAD)"; exit 1; }
+
+      - name: Apply NRG patches
+        run: |
+          cd godot
+          for patch in ../patches/*.patch; do
+            echo "Applying $patch"
+            git apply --check "$patch"
+            git apply "$patch"
+          done
+          git diff --stat
+
+      - name: Restore SCons cache
+        uses: actions/cache@v4
+        with:
+          path: godot/.scons_cache
+          key: scons-ios-editor-${{ env.GODOT_COMMIT }}-${{ hashFiles('patches/*.patch') }}
+          restore-keys: |
+            scons-ios-editor-${{ env.GODOT_COMMIT }}-
+
+      - name: Build Godot iOS editor
+        run: |
+          cd godot
+          scons $SCONS_FLAGS cache_path=.scons_cache -j"$(sysctl -n hw.ncpu)" 2>&1 | tee ../build.log
+          ls -lh bin/
+
+      - name: Package unsigned IPA
+        run: |
+          LIB="$(ls godot/bin/libgodot.ios.editor.arm64.a)"
+          chmod +x scripts/package_ipa.sh
+          scripts/package_ipa.sh "$LIB" dist 2>&1 | tee package.log
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: NRG-Engine-unsigned-IPA
+          path: dist/NRG-Engine-unsigned.ipa
+          if-no-files-found: error
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: |
+            build.log
+            package.log
+          if-no-files-found: ignore
